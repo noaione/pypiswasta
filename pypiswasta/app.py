@@ -543,7 +543,7 @@ def _install_routes(app: FastAPI) -> None:
         payload = {
             "schemaVersion": 1,
             "label": metric,
-            "message": value,
+            "message": str(value),
             "color": "blue",
         }
         return JSONResponse(payload, headers={"Cache-Control": "no-cache, must-revalidate"})
