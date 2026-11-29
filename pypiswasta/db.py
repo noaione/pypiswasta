@@ -18,7 +18,7 @@ from pathlib import Path
 
 from packaging.utils import canonicalize_name, canonicalize_version
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 ROLES = ("admin", "upload", "reader")
 
@@ -168,6 +168,21 @@ BEGIN
 END;
 """
 
+# v7 records how often each published file is downloaded. Rows are keyed by the
+# project and filename rather than by the artifact row so a count survives file
+# replacement and deletion of that one file; deleting the whole project cascades.
+# The version is joined from ``artifacts`` at read time, so per-version totals
+# never go stale when a filename is replaced.
+_SCHEMA_V7 = """
+CREATE TABLE IF NOT EXISTS download_counts (
+    package_id         INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+    filename           TEXT NOT NULL,
+    count              INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
+    last_downloaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (package_id, filename)
+);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
@@ -175,6 +190,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (4, _SCHEMA_V4),
     (5, _SCHEMA_V5),
     (6, _SCHEMA_V6),
+    (7, _SCHEMA_V7),
 )
 
 
@@ -638,6 +654,42 @@ class Database:
             wheels.add(row["sha256"])
             metadata.add(row["metadata_sha256"])
         return wheels, metadata
+
+    # -- download counters ----------------------------------------------------
+
+    def add_download_count(self, conn: sqlite3.Connection, package_id: int, filename: str, count: int) -> None:
+        """Add buffered download hits for one file inside the caller's transaction."""
+        conn.execute(
+            "INSERT INTO download_counts (package_id, filename, count) VALUES (?, ?, ?) "
+            "ON CONFLICT(package_id, filename) DO UPDATE SET "
+            "count = download_counts.count + excluded.count, "
+            "last_downloaded_at = CURRENT_TIMESTAMP",
+            (package_id, filename, count),
+        )
+
+    def download_counts(self, package_id: int) -> dict[str, int]:
+        """Recorded downloads per filename, including files no longer published."""
+        rows = self.conn.execute(
+            "SELECT filename, count FROM download_counts WHERE package_id = ?",
+            (package_id,),
+        ).fetchall()
+        return {row["filename"]: int(row["count"]) for row in rows}
+
+    def total_downloads(self, package_id: int) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(count), 0) AS total FROM download_counts WHERE package_id = ?",
+            (package_id,),
+        ).fetchone()
+        return int(row["total"])
+
+    def download_totals(self) -> dict[str, int]:
+        """Every project's total download count, keyed by normalized name."""
+        rows = self.conn.execute(
+            "SELECT p.name AS name, COALESCE(SUM(d.count), 0) AS total "
+            "FROM packages p LEFT JOIN download_counts d ON d.package_id = p.id "
+            "GROUP BY p.id, p.name"
+        ).fetchall()
+        return {row["name"]: int(row["total"]) for row in rows}
 
     # -- credentials ----------------------------------------------------------
 

@@ -45,6 +45,7 @@ from .distributions import (
     distribution_kind,
     stage_upload,
 )
+from .metrics import DownloadCounter
 from .sdists import inspect_sdist, parse_sdist_filename_strict
 from .storage import METADATA as METADATA_KIND
 from .storage import OBJECT as OBJECT_KIND
@@ -150,6 +151,8 @@ async def _watch_auth_changes(app: FastAPI) -> None:
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     watcher = asyncio.create_task(_watch_auth_changes(app))
+    downloads: DownloadCounter = app.state.downloads
+    downloads.start(app.state.database)
     try:
         yield
     finally:
@@ -158,6 +161,8 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await watcher
         except asyncio.CancelledError:
             pass
+        # Persists hits that arrived since the last periodic flush.
+        downloads.stop(app.state.database)
         app.state.database.close()
 
 
@@ -194,6 +199,10 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     app.state.store = store
     app.state.auth = auth_store
     app.state.auth_revision = auth_revision
+    app.state.downloads = DownloadCounter(
+        enabled=config.metrics.downloads,
+        flush_interval=config.metrics.flush_interval_seconds,
+    )
 
     app.add_middleware(SetupGateMiddleware)
 
@@ -514,6 +523,31 @@ def _install_routes(app: FastAPI) -> None:
             project_names=credential.project_names,
         )
 
+    # -- public statistics and shields.io badges -----------------------------
+
+    @app.api_route("/api/stats/{name}", methods=["GET", "HEAD"])
+    def public_statistics(request: Request, name: str) -> JSONResponse:
+        return JSONResponse(
+            _statistics_payload(request, name),
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
+
+    @app.api_route("/api/badges/{metric}/{name}", methods=["GET", "HEAD"])
+    def public_badge(request: Request, metric: str, name: str) -> JSONResponse:
+        if metric not in ("downloads", "version"):
+            raise _not_found()
+        statistics = _statistics_payload(request, name)
+        value = statistics["downloads"] if metric == "downloads" else statistics["latest_version"]
+        # The shields.io "endpoint" badge schema. A numeric message lets
+        # shields.io apply its own compact formatting (1234 -> 1.2k).
+        payload = {
+            "schemaVersion": 1,
+            "label": metric,
+            "message": value,
+            "color": "blue",
+        }
+        return JSONResponse(payload, headers={"Cache-Control": "no-cache, must-revalidate"})
+
     # -- upload --------------------------------------------------------------
 
     # Registered on both spellings rather than redirecting: `uv publish` and
@@ -539,11 +573,14 @@ def _install_routes(app: FastAPI) -> None:
         packages = []
         rows = database.list_projects(visibility=visibility, query=query or None)
         rows = [row for row in rows if credential.allows_project(row["name"])]
+        downloads: DownloadCounter = request.app.state.downloads
         for row in rows:
             artifacts = database.list_artifacts(row["id"])
+            counts = downloads.snapshot(database, int(row["id"]))
             packages.append({
                 "name": row["name"],
                 "private": bool(row["private"]),
+                "downloads": sum(counts.values()),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "files": [
@@ -557,6 +594,7 @@ def _install_routes(app: FastAPI) -> None:
                         "packagetype": artifact["packagetype"],
                         "uploaded_at": artifact["uploaded_at"],
                         "replaced_at": artifact["replaced_at"],
+                        "downloads": counts.get(artifact["filename"], 0),
                     }
                     for artifact in artifacts
                 ],
@@ -699,6 +737,66 @@ def _project_index(
 # --------------------------------------------------------------------------- #
 
 
+def _statistics_payload(request: Request, raw_name: str) -> dict[str, object]:
+    """Download and version statistics for one *public* project.
+
+    Private projects answer 404 exactly like unknown names, so neither the
+    statistics nor the badge endpoints reveal that they exist. Projects without
+    any published file are hidden here for the same reason the Simple index
+    hides them.
+    """
+    _, database, _, _ = _state(request)
+    downloads: DownloadCounter = request.app.state.downloads
+    name = _normalize_name(raw_name)
+    package = database.get_package(name)
+    if package is None or package["private"]:
+        raise _not_found()
+
+    artifacts = database.list_artifacts(package["id"])
+    if not artifacts:
+        raise _not_found()
+
+    counts = downloads.snapshot(database, int(package["id"]))
+    files = [
+        {
+            "filename": artifact["filename"],
+            "version": artifact["version"],
+            "downloads": counts.get(artifact["filename"], 0),
+            "yanked": artifact["yanked_reason"] is not None,
+        }
+        for artifact in artifacts
+    ]
+
+    # Version is joined from the live artifact rows, so a replacement does not
+    # leave a stale version behind. A version is yanked when all its files are:
+    # yanking is release-wide.
+    version_downloads: dict[str, int] = {}
+    version_yanked: dict[str, bool] = {}
+    for artifact in artifacts:
+        version = str(artifact["version"])
+        version_downloads[version] = version_downloads.get(version, 0) + counts.get(artifact["filename"], 0)
+        yanked = artifact["yanked_reason"] is not None
+        version_yanked[version] = version_yanked.get(version, True) and yanked
+
+    ordered = simple.sorted_versions(list(version_downloads))
+    versions = [
+        {"version": version, "downloads": version_downloads[version], "yanked": version_yanked[version]}
+        for version in ordered
+    ]
+    # Badges advertise the newest release an installer would actually select.
+    latest = next((version for version in reversed(ordered) if not version_yanked[version]), ordered[-1])
+
+    return {
+        "name": name,
+        # Includes hits for files that were later replaced or deleted; the
+        # per-version list only covers currently published files.
+        "downloads": sum(counts.values()),
+        "latest_version": latest,
+        "versions": versions,
+        "files": files,
+    }
+
+
 def _serve_file(
     request: Request,
     digest: str,
@@ -731,6 +829,16 @@ def _serve_file(
     path = store.metadata_path(row["metadata_sha256"]) if is_sidecar else store.object_path(row["sha256"])
     if not path.is_file():
         raise _not_found()
+
+    if (
+        request.method == "GET"
+        and not is_sidecar
+        # A conditional request is a revalidation, not a fresh download;
+        # counting it would inflate repeat traffic from caches.
+        and "if-none-match" not in request.headers
+        and "if-modified-since" not in request.headers
+    ):
+        request.app.state.downloads.record(int(row["package_id"]), row["filename"])
 
     return FileResponse(
         path,

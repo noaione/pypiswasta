@@ -56,6 +56,7 @@ changing dependencies.
 | `pypiswasta/config.py` | TOML parsing, defaults, validation and atomic config writing |
 | `pypiswasta/auth.py` | Role/token snapshots, password verification and route dependencies |
 | `pypiswasta/db.py` | Schema migrations, transactions, package/artifact queries and search prefilters |
+| `pypiswasta/metrics.py` | Buffered download counters and their periodic SQLite flush |
 | `pypiswasta/storage.py` | Staging, immutable SHA-256 objects and metadata blobs |
 | `pypiswasta/distributions.py` | Shared distribution types, errors and bounded upload staging |
 | `pypiswasta/wheels.py`, `sdists.py`, `_metadata.py` | Archive inspection, filename/metadata validation and Unicode header decoding |
@@ -137,6 +138,18 @@ FastAPI's test client; do not depend on a production configuration or data store
 - Schema v6 tracks auth-table mutations in `auth_state`; triggers update the
   revision in the same transaction. Workers poll it every 500 ms and atomically
   install a consistent credentials-and-tokens snapshot when it changes.
+- Schema v7 stores download counts in `download_counts`, keyed by
+  `(package_id, filename)`, so counts survive file replacement and deletion of
+  that file and cascade only when the project is deleted. Version is joined from
+  `artifacts` at read time; do not duplicate it in the counter table. Count an
+  unconditional `GET` of a distribution file only: never `HEAD`, metadata
+  sidecars or conditional requests. Never write SQLite on the download path;
+  `DownloadCounter` buffers hits per process and flushes them in one
+  `BEGIN IMMEDIATE` transaction from its background thread (and on shutdown),
+  restoring the batch if the write fails. Reads merge persisted rows with the
+  buffer, so they may lag by one flush but must never count a hit twice.
+  Statistics and badge endpoints expose public projects only; private projects
+  return `404` exactly like unknown names.
 - GC must recheck live references and delete candidates while holding the same
   SQLite writer lock used by publishing. Blob age alone is insufficient:
   re-publishing identical bytes can make an old orphan live again.
@@ -153,9 +166,15 @@ FastAPI's test client; do not depend on a production configuration or data store
 
 The main routes are public `/simple/` and `/files/...`, authenticated
 `/private/simple/` and `/private/files/...`, upload `/legacy/`, HTML catalog
-`/search`, XML-RPC `/pypi`, admin `/api/admin/packages`, setup `/setup` and health
-`/healthz`. Simple indexes negotiate HTML/JSON and provide core-metadata sidecars.
+`/search`, XML-RPC `/pypi`, public statistics `/api/stats/{name}` and badges
+`/api/badges/{downloads|version}/{name}`, admin `/api/admin/packages`, setup
+`/setup` and health `/healthz`. Simple indexes negotiate HTML/JSON and provide
+core-metadata sidecars.
 
+- `/api/stats/{name}` returns `name`, `downloads`, `latest_version`, `versions`
+  and `files` for a public project, and `/api/badges/...` returns shields.io
+  endpoint-badge JSON (`schemaVersion`, `label`, `message`, `color`). Both use
+  `no-cache, must-revalidate` and answer `404` for private or unknown projects.
 - Keep public/private URL namespaces separate. Encode each filename as a URL
   path component, including filenames with local-version `+` characters.
 - Preserve private response cache protections. HTML search uses
@@ -188,7 +207,8 @@ setup/authentication; `test_tokens.py` for token lifecycle; `test_yanking.py` fo
 CLI yanks, index metadata, version equivalence and upload persistence; `test_upload.py`,
 `test_wheels.py` and `test_sdist.py` for publishing; `test_simple_api.py` and
 `test_admin_api.py` for visibility and downloads; `test_search.py` and
-`test_rpc.py` for search; `test_migrations.py` and the GC cases in `test_cli.py`
+`test_rpc.py` for search; `test_metrics.py` for download counting, flush and
+badge endpoints; `test_migrations.py` and the GC cases in `test_cli.py`
 for transaction/concurrency behavior. Prefer controlled events/barriers for race
 regressions rather than timing-only sleeps.
 

@@ -15,7 +15,18 @@ from pathlib import Path
 import pytest
 
 from pypiswasta import db as db_module
-from pypiswasta.db import _SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3, SCHEMA_VERSION, Database, _enable_wal, _iter_statements
+from pypiswasta.db import (
+    _SCHEMA_V1,
+    _SCHEMA_V2,
+    _SCHEMA_V3,
+    _SCHEMA_V4,
+    _SCHEMA_V5,
+    _SCHEMA_V6,
+    SCHEMA_VERSION,
+    Database,
+    _enable_wal,
+    _iter_statements,
+)
 
 WHEEL = "demo-1.0.0-py3-none-any.whl"
 
@@ -114,6 +125,28 @@ def test_upgrades_v3_without_yanking_existing_releases(tmp_path: Path) -> None:
             assert database.set_release_yanked(conn, 1, "1.0", reason="Broken release")
         database.migrate()
         assert database.list_artifacts(1)[0]["yanked_reason"] == "Broken release"
+    finally:
+        database.close()
+
+
+def test_upgrades_v6_adding_download_counts(tmp_path: Path) -> None:
+    path = tmp_path / "v6.db"
+    seed(
+        path,
+        _SCHEMA_V1 + _SCHEMA_V2 + _SCHEMA_V3 + _SCHEMA_V4 + _SCHEMA_V5 + _SCHEMA_V6,
+        6,
+        "INSERT INTO artifacts (package_id, filename, version, sha256, metadata_sha256, size)"
+        " VALUES (1, ?, '1.0.0', ?, ?, 123)",
+        (WHEEL, "a" * 64, "b" * 64),
+    )
+    database = Database(path)
+    try:
+        database.migrate()
+        assert database.schema_version == SCHEMA_VERSION
+        assert database.download_counts(1) == {}
+        with database.write() as conn:
+            database.add_download_count(conn, 1, WHEEL, 2)
+        assert database.download_counts(1) == {WHEEL: 2}
     finally:
         database.close()
 

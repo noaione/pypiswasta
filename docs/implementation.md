@@ -916,3 +916,35 @@ are role-domain-separated. Create, update, remove and role credential commands
 take effect without restarting the service; changing the TOML configuration
 still requires a restart.
 
+
+### 15.19 Download statistics and shields.io badges
+
+Schema v7 adds `download_counts`, keyed by `(package_id, filename)` with a
+counter and a last-download timestamp. Keeping the key on the filename rather
+than the artifact row lets a count survive replacing that file and deleting it;
+deleting the project cascades. The version shown alongside a count is joined
+from `artifacts` at read time, so a replacement cannot leave a stale version in
+the statistics.
+
+A download is an unconditional `GET` of a distribution file. `HEAD` probes,
+`application/octet-stream` requests for the `.metadata` sidecar and conditional
+requests (`If-None-Match`, `If-Modified-Since`) are not counted. The handler
+never writes SQLite: publishing, deletion and GC take the writer lock, and a
+per-download write would serialize downloads behind them. `DownloadCounter`
+buffers hits per process and a background thread flushes them every
+`metrics.flush_interval_seconds` (default 5 s) and once more during shutdown.
+A failed flush restores its batch for the next attempt. Reads merge the
+persisted rows with the buffer; a flush in progress can make a read lag by one
+interval, but no hit is counted twice. In a multi-worker deployment each worker
+flushes its own share, so totals remain correct while an individual worker's
+per-request read of the buffer is incomplete.
+
+`GET /api/stats/{name}` returns the total, the per-version and per-file counts
+and `latest_version` (the newest non-yanked release, falling back to the newest
+release when everything is yanked) for a public project.
+`GET /api/badges/{downloads|version}/{name}` returns the shields.io endpoint
+badge schema, with a numeric download message so shields.io can apply its own
+compact formatting. Private projects return `404` from both endpoints, exactly
+like unknown names, and `metrics.downloads = false` disables collection. The
+admin package listing includes the same counts, and `pypiswasta package stats`
+and `pypiswasta package badge` expose them on the server.

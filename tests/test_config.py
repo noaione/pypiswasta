@@ -31,6 +31,7 @@ def test_render_load_roundtrip(tmp_path: Path) -> None:
     assert loaded.storage == original.storage
     assert loaded.repository == original.repository
     assert loaded.performance == original.performance
+    assert loaded.metrics == original.metrics
 
 
 def test_written_config_is_owner_only(tmp_path: Path) -> None:
@@ -89,6 +90,8 @@ def test_missing_required_keys() -> None:
         ({"storage": {"max_upload_size_mb": 0}}, "max_upload_size_mb"),
         ({"performance": {"upload_chunk_size_kb": 1}}, "upload_chunk_size_kb"),
         ({"performance": {"sqlite_busy_timeout_ms": 1}}, "sqlite_busy_timeout_ms"),
+        ({"metrics": {"downloads": "yes"}}, "metrics.downloads"),
+        ({"metrics": {"flush_interval_seconds": 0}}, "metrics.flush_interval_seconds"),
     ],
 )
 def test_rejects_invalid_values(patch: dict, message: str) -> None:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,9 @@ MIN_CHUNK_KB = 64
 MAX_CHUNK_KB = 16384
 MIN_BUSY_TIMEOUT_MS = 100
 MAX_BUSY_TIMEOUT_MS = 120000
+
+MIN_FLUSH_INTERVAL_SECONDS = 0.5
+MAX_FLUSH_INTERVAL_SECONDS = 300.0
 
 BRANDING_NAME_MAX = 64
 BRANDING_TAGLINE_MAX = 200
@@ -68,6 +71,16 @@ class PerformanceConfig:
 
 
 @dataclass(frozen=True)
+class MetricsConfig:
+    """Download collection, buffered in memory and flushed to SQLite."""
+
+    #: Count downloads of published distribution files.
+    downloads: bool = True
+    #: Seconds between buffered-count flushes.
+    flush_interval_seconds: float = 5.0
+
+
+@dataclass(frozen=True)
 class BrandingConfig:
     """Operator-visible identity, used by the HTML shell and the Basic realm."""
 
@@ -94,6 +107,7 @@ class Config:
     repository: RepositoryConfig
     performance: PerformanceConfig
     branding: BrandingConfig
+    metrics: MetricsConfig = field(default_factory=MetricsConfig)
     path: Path | None = None
 
 
@@ -143,6 +157,27 @@ def _str(table: dict[str, Any], key: str, default: str, where: str) -> str:
     if not isinstance(value, str):
         raise ConfigError(f"{where}.{key} must be a string")
     return value
+
+
+def _float(
+    table: dict[str, Any],
+    key: str,
+    default: float,
+    where: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    if key not in table:
+        return default
+    value = table[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{where}.{key} must be a number")
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{where}.{key} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{where}.{key} must be <= {maximum}")
+    return float(value)
 
 
 def _parse_server(table: dict[str, Any]) -> ServerConfig:
@@ -204,10 +239,27 @@ def _parse_performance(table: dict[str, Any]) -> PerformanceConfig:
     return PerformanceConfig(upload_chunk_size_kb=chunk_kb, sqlite_busy_timeout_ms=busy_timeout_ms)
 
 
+def _parse_metrics(table: dict[str, Any]) -> MetricsConfig:
+    downloads = _bool(table, "downloads", True, "metrics")
+    flush_interval = _float(
+        table,
+        "flush_interval_seconds",
+        5.0,
+        "metrics",
+        minimum=MIN_FLUSH_INTERVAL_SECONDS,
+        maximum=MAX_FLUSH_INTERVAL_SECONDS,
+    )
+    return MetricsConfig(downloads=downloads, flush_interval_seconds=flush_interval)
+
+
 def _toml_string(value: str) -> str:
     """Render ``value`` as a quoted TOML basic string."""
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _toml_bool(value: bool) -> str:
+    return "true" if value else "false"
 
 
 def _parse_colour(table: dict[str, Any], key: str, default: str) -> str:
@@ -261,6 +313,7 @@ def parse_config(data: dict[str, Any], *, path: Path | None = None) -> Config:
         repository=_parse_repository(_as_table(data, "repository")),
         performance=_parse_performance(_as_table(data, "performance")),
         branding=_parse_branding(_as_table(data, "branding")),
+        metrics=_parse_metrics(_as_table(data, "metrics")),
         path=path,
     )
 
@@ -287,7 +340,6 @@ def load_config(path: str | Path) -> Config:
 
 def render_config(config: Config) -> str:
     """Render a commented configuration file for ``pypiswasta init``."""
-    allow_overwrite = "true" if config.repository.allow_overwrite else "false"
     return f"""\
 # PyPISwasta configuration.
 #
@@ -308,11 +360,17 @@ max_upload_size_mb = {config.storage.max_upload_size_mb}
 
 [repository]
 default_visibility = "{config.repository.default_visibility}"
-allow_overwrite = {allow_overwrite}
+allow_overwrite = {_toml_bool(config.repository.allow_overwrite)}
 
 [performance]
 upload_chunk_size_kb = {config.performance.upload_chunk_size_kb}
 sqlite_busy_timeout_ms = {config.performance.sqlite_busy_timeout_ms}
+
+[metrics]
+# Count downloads of published distribution files. Counts are buffered in
+# memory and written to SQLite every `flush_interval_seconds`.
+downloads = {_toml_bool(config.metrics.downloads)}
+flush_interval_seconds = {config.metrics.flush_interval_seconds}
 
 [branding]
 # Shown in page titles, the index heading and the Basic auth realm.
@@ -337,6 +395,7 @@ def default_config(data_dir: str | Path, *, database: str | Path | None = None) 
         repository=RepositoryConfig(),
         performance=PerformanceConfig(),
         branding=BrandingConfig(),
+        metrics=MetricsConfig(),
     )
 
 

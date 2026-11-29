@@ -33,6 +33,13 @@ allow_overwrite = true
 upload_chunk_size_kb = 1024
 sqlite_busy_timeout_ms = 5000
 
+[metrics]
+# Count downloads of published distribution files. Requests for the
+# core-metadata sidecar, HEAD probes and conditional requests are not counted.
+downloads = true
+# Download hits are buffered in memory and written to SQLite this often.
+flush_interval_seconds = 5.0
+
 [branding]
 # Product identity. Every key is optional; the values below are the defaults.
 #

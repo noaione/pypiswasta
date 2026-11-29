@@ -173,6 +173,8 @@ private: /private/simple/</pre>
   <li><a href="/simple/">/simple/</a> &mdash; public project index (HTML or JSON)</li>
   <li><a href="/private/simple/">/private/simple/</a> &mdash; all projects (reader credentials)</li>
   <li><a href="/search">/search</a> &mdash; find a project by name</li>
+  <li><code>GET /api/stats/&lt;project&gt;</code> &mdash; download statistics for a public project</li>
+  <li><code>GET /api/badges/&lt;downloads|version&gt;/&lt;project&gt;</code> &mdash; shields.io badge data</li>
   <li><code>POST /pypi</code> &mdash; XML-RPC <code>search</code>, for <code>pip search</code></li>
   <li><code>POST /legacy/</code> &mdash; upload a wheel or sdist (upload credentials)</li>
   <li><code>GET /api/admin/packages</code> &mdash; admin package listing</li>

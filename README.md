@@ -284,6 +284,68 @@ pip search --index https://pypi.example.com/pypi my-package
 
 Use `/pypi` for this command, rather than `/simple/`.
 
+## Download statistics and badges
+
+Each successful download of a distribution file is counted per project and
+filename. Metadata sidecar requests, `HEAD` probes and conditional requests are
+not counted. Counts are buffered in memory and written to SQLite every few
+seconds, so a running service's counts can trail real traffic by about one flush
+interval. They survive replacing a file and deleting an individual file. With
+more than one worker, each worker buffers its own hits, so a statistics response
+may briefly omit hits that another worker has not flushed yet.
+
+Statistics are available for **public** projects; private projects answer `404`
+on these endpoints, exactly like an unknown name, so their existence is not
+revealed. Use the CLI on the server for private projects.
+
+```sh
+curl https://pypi.example.com/api/stats/my-package
+```
+
+```json
+{
+  "name": "my-package",
+  "downloads": 42,
+  "latest_version": "1.2.0",
+  "versions": [{"version": "1.2.0", "downloads": 30, "yanked": false}],
+  "files": [{"filename": "my_package-1.2.0-py3-none-any.whl", "version": "1.2.0", "downloads": 30, "yanked": false}]
+}
+```
+
+`latest_version` is the newest release that is not yanked (the newest release
+overall when every version is yanked). The total includes downloads of files
+that were later deleted, so it can exceed the sum of the per-version counts.
+
+Badges use [shields.io endpoint badges](https://shields.io/badges/endpoint-badge).
+The index returns the JSON schema shields.io expects:
+
+```text
+https://pypi.example.com/api/badges/downloads/my-package
+https://pypi.example.com/api/badges/version/my-package
+```
+
+Embed them in a README:
+
+```markdown
+![downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fpypi.example.com%2Fapi%2Fbadges%2Fdownloads%2Fmy-package)
+![version](https://img.shields.io/endpoint?url=https%3A%2F%2Fpypi.example.com%2Fapi%2Fbadges%2Fversion%2Fmy-package)
+```
+
+Generate the URLs and Markdown for a project with:
+
+```sh
+pypiswasta package badge my-package --base-url https://pypi.example.com --config /etc/pypiswasta/config.toml
+```
+
+Printable badges require `pypi.example.com` to be reachable from shields.io's
+servers; a loopback-only deployment cannot use the hosted service. Inspect counts
+directly on the server with:
+
+```sh
+pypiswasta package stats --config /etc/pypiswasta/config.toml
+pypiswasta package stats my-package --config /etc/pypiswasta/config.toml
+```
+
 ## Configuration and maintenance
 
 The full configuration is in [config.example.toml](config.example.toml).
@@ -296,6 +358,8 @@ Storage paths must be absolute. The main defaults are:
 | `storage.max_upload_size_mb` | `1024` | Maximum artifact size in MiB |
 | `repository.default_visibility` | `"private"` | Visibility of new projects |
 | `repository.allow_overwrite` | `true` | Allow different bytes for an existing filename |
+| `metrics.downloads` | `true` | Record per-file download counts |
+| `metrics.flush_interval_seconds` | `5.0` | How often buffered counts reach SQLite |
 
 Optional `[branding]` settings change the title, tagline, colors and footer.
 The footer accepts trusted HTML. Credentials live in SQLite, not in TOML;

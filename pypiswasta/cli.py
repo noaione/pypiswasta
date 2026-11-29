@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
@@ -390,11 +391,74 @@ def _cmd_package_list(args: argparse.Namespace) -> int:
     if not rows:
         print("no projects")
         return 0
+    totals = database.download_totals()
     for row in rows:
         visibility = "private" if row["private"] else "public"
         count = database.count_artifacts(row["id"])
-        print(f"{visibility:<7} {row['name']}\t{count} file(s)")
+        print(f"{visibility:<7} {row['name']}\t{count} file(s)\t{totals.get(row['name'], 0)} download(s)")
     return 0
+
+
+def _cmd_package_stats(args: argparse.Namespace) -> int:
+    """Show persisted download counts; the running service may still be buffering."""
+    config = load_config(args.config)
+    database = _open_db(config)
+    try:
+        if args.name is None:
+            rows = database.list_projects()
+            if not rows:
+                print("no projects")
+                return 0
+            totals = database.download_totals()
+            for row in rows:
+                visibility = "private" if row["private"] else "public"
+                print(f"{visibility:<7} {row['name']}\t{totals.get(row['name'], 0)} download(s)")
+            return 0
+
+        name = canonicalize_name(args.name)
+        package = database.get_package(name)
+        if package is None:
+            print(f"error: unknown project: {name}", file=sys.stderr)
+            return 1
+        counts = database.download_counts(package["id"])
+        print(f"{name}: {sum(counts.values())} download(s)")
+        for artifact in database.list_artifacts(package["id"]):
+            marker = " (yanked)" if artifact["yanked_reason"] is not None else ""
+            print(f"  {artifact['version']:<12} {artifact['filename']}\t{counts.get(artifact['filename'], 0)}{marker}")
+        return 0
+    finally:
+        database.close()
+
+
+def _cmd_package_badge(args: argparse.Namespace) -> int:
+    """Print the statistics URL and shields.io badge snippets for a project."""
+    config = load_config(args.config)
+    database = _open_db(config)
+    try:
+        name = canonicalize_name(args.name)
+        package = database.get_package(name)
+        if package is None:
+            print(f"error: unknown project: {name}", file=sys.stderr)
+            return 1
+        if package["private"]:
+            print(
+                "warning: private projects answer 404 on the public statistics and badge "
+                "endpoints; make the project public first",
+                file=sys.stderr,
+            )
+
+        base_url = args.base_url.rstrip("/")
+        print(f"statistics:  {base_url}/api/stats/{name}")
+        print(f"downloads:   {base_url}/api/badges/downloads/{name}")
+        print(f"version:     {base_url}/api/badges/version/{name}")
+        print()
+        print("Markdown:")
+        for metric in ("downloads", "version"):
+            endpoint = quote(f"{base_url}/api/badges/{metric}/{name}", safe="")
+            print(f"![{metric}](https://img.shields.io/endpoint?url={endpoint})")
+        return 0
+    finally:
+        database.close()
 
 
 def _cmd_package_visibility(args: argparse.Namespace) -> int:
@@ -649,6 +713,24 @@ def _build_parser() -> argparse.ArgumentParser:
 
     package_list = package_sub.add_parser("list", parents=[common], help="list projects")
     package_list.set_defaults(handler=_cmd_package_list)
+
+    package_stats = package_sub.add_parser("stats", parents=[common], help="show recorded download counts")
+    package_stats.add_argument("name", nargs="?", default=None, help="project name (omit to list every project)")
+    package_stats.set_defaults(handler=_cmd_package_stats)
+
+    package_badge = package_sub.add_parser(
+        "badge",
+        parents=[common],
+        help="print shields.io badge markup for a project",
+    )
+    package_badge.add_argument("name")
+    package_badge.add_argument(
+        "--base-url",
+        required=True,
+        metavar="URL",
+        help="public base URL of this index, such as https://pypi.example.com",
+    )
+    package_badge.set_defaults(handler=_cmd_package_badge)
 
     package_visibility = package_sub.add_parser("visibility", parents=[common], help="change project visibility")
     package_visibility.add_argument("name")
